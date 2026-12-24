@@ -103,9 +103,20 @@ class AttributionVerdict:
             sum(v.est_capability_loss_pct for v in self.layers), 1
         )
         if self.total_estimated_loss_pct <= 0:
+            self.dominant_layer = ""
+            inconclusive = [v for v in self.layers if v.inconclusive]
+            if inconclusive:
+                # One layer never ran a behavioral check (every probe failed at
+                # the HTTP/transport level): saying "configuration looks
+                # correct" would erase that gap.
+                names = ", ".join(v.layer for v in inconclusive)
+                self.one_liner = (
+                    f"{self.model}: probe run failed — layer(s) {names} could not "
+                    f"be probed at {self.endpoint}; resolve server errors, then re-run"
+                )
+                return
             # No layer is misconfigured: naming a "dominant" culprit at ~0%
             # loss would be a phantom diagnosis.
-            self.dominant_layer = ""
             self.one_liner = (
                 f"{self.model}: no significant capability gap detected — "
                 f"configuration looks correct"

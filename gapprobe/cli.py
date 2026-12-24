@@ -94,12 +94,16 @@ def probe(
             _print_layer_table(sp)
 
     # Assemble cross-layer verdict
-    if layer_verdicts and all(v.inconclusive for v in layer_verdicts):
-        # Every probe died at the HTTP level: prescribing template/sampler
-        # fixes would misattribute a server failure to the model config.
-        suggested_fix = "resolve server errors, then re-run gapprobe probe"
+    misconfig_hints = [h for h, v in zip(fix_hints, layer_verdicts) if v.is_misconfigured]
+    if any(v.inconclusive for v in layer_verdicts):
+        # A layer never ran a behavioral check: prescribing "no fix needed"
+        # would hide the server failure, so keep any misconfigured-layer hints
+        # and always tell the user to resolve server errors first.
+        suggested_fix = " | ".join(
+            misconfig_hints + ["resolve server errors, then re-run gapprobe probe"]
+        )
     else:
-        suggested_fix = " | ".join(h for h, v in zip(fix_hints, layer_verdicts) if v.is_misconfigured)
+        suggested_fix = " | ".join(misconfig_hints)
     if not suggested_fix:
         suggested_fix = "no fix needed — configuration looks correct"
 

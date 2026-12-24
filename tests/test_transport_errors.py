@@ -16,7 +16,7 @@ from gapprobe.layers.chat_template import ChatTemplateLayer
 from gapprobe.layers.sampling import SamplingLayer
 from gapprobe.probe import ProbeEngine, ProbeSpec
 from gapprobe.registry import REGISTRY
-from gapprobe.verdict import assemble_verdict
+from gapprobe.verdict import LayerVerdict, assemble_verdict
 
 # Canonical replies keyed by the probe's last user message (same fixture set
 # as test_sampling_defaults), so non-failing probes pass in mixed scenarios.
@@ -161,3 +161,107 @@ class TestCliEndToEnd:
         assert "capability loss" not in result.output
         assert "--chat-template qwen3" not in result.output
         assert "resolve those first" in result.output
+
+
+def _system_role_rejecting_handler(seen):
+    """Reject every request containing a system message with HTTP 400.
+
+    Chat-template probes all carry role=system (so that layer is inconclusive);
+    the sampling probes without a system message answer canonically.
+    """
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "Qwen3-32B"}]})
+        if request.url.path == "/props":
+            return httpx.Response(404)
+        if request.url.path == "/v1/chat/completions":
+            messages = json.loads(request.content)["messages"]
+            if any(m.get("role") == "system" for m in messages):
+                return httpx.Response(400)
+            user = messages[-1]["content"]
+            reply = _REPLIES.get(user, "ok")
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+        return httpx.Response(404)
+
+    return handle
+
+
+class TestPartialInconclusiveRun:
+    def test_assemble_reports_partial_probe_run_failure(self):
+        v = assemble_verdict(
+            "Qwen3-32B",
+            "http://localhost:8080",
+            [
+                LayerVerdict(
+                    "chat_template",
+                    0.0,
+                    0.0,
+                    ["all 6 probes failed with HTTP/transport errors"],
+                    inconclusive=True,
+                ),
+                LayerVerdict("sampling", 0.0, 0.0, ["all passed"]),
+            ],
+            suggested_fix="no fix needed — configuration looks correct",
+        )
+        assert "probe run failed" in v.one_liner
+        assert "chat_template" in v.one_liner
+        assert "configuration looks correct" not in v.one_liner
+        assert v.dominant_layer == ""
+        assert v.total_estimated_loss_pct == 0.0
+
+    def test_cli_partial_inconclusive_reports_layer_and_suggested_fix(self, monkeypatch):
+        captured = {}
+        import gapprobe.verdict as verdict_mod
+
+        real_assemble = verdict_mod.assemble_verdict
+
+        def wrap(model, endpoint, layer_verdicts, suggested_fix=""):
+            captured["suggested_fix"] = suggested_fix
+            return real_assemble(model, endpoint, layer_verdicts, suggested_fix=suggested_fix)
+
+        monkeypatch.setattr(
+            "gapprobe.probe.ProbeEngine",
+            lambda endpoint: ProbeEngine(
+                endpoint, transport=httpx.MockTransport(_system_role_rejecting_handler([]))
+            ),
+        )
+        monkeypatch.setattr("gapprobe.verdict.assemble_verdict", wrap)
+        result = runner.invoke(app, ["probe", "--endpoint", "http://localhost:8080"])
+        assert result.exit_code == 0
+        assert "probe run failed" in result.output
+        assert "chat_template" in result.output
+        assert "configuration looks correct" not in result.output
+        assert captured["suggested_fix"] == "resolve server errors, then re-run gapprobe probe"
+
+    def test_two_clean_layers_still_report_clean(self):
+        engine = _engine(chat_status=200, fail_contents=set())
+        ct = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        sp = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        v = assemble_verdict(
+            "Qwen3-32B",
+            "http://localhost:8080",
+            [ct, sp],
+            suggested_fix="no fix needed — configuration looks correct",
+        )
+        assert v.one_liner == (
+            "Qwen3-32B: no significant capability gap detected — configuration looks correct"
+        )
+        assert v.dominant_layer == ""
+
+    def test_misconfigured_layer_plus_clean_layer_keeps_attribution(self):
+        v = assemble_verdict(
+            "Qwen3-32B",
+            "http://localhost:8080",
+            [
+                LayerVerdict("chat_template", 0.5, 24.5, ["ct_role_recognition: not found"]),
+                LayerVerdict("sampling", 0.0, 0.0, ["all passed"]),
+            ],
+            suggested_fix="llama-server --chat-template qwen3",
+        )
+        assert "capability loss" in v.one_liner
+        assert "dominant layer=chat_template" in v.one_liner
+        assert v.dominant_layer == "chat_template"
+        assert v.total_estimated_loss_pct == 24.5

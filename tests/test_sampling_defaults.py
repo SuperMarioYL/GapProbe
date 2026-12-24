@@ -32,8 +32,11 @@ _REPLIES = {
 }
 
 
-def _handler(seen, props_body=None, fail_contents=()):
-    """MockTransport handler: /props plus pass/fail chat completions."""
+def _handler(seen, props_body=None, fail_contents=(), chat_status=200):
+    """MockTransport handler: /props plus pass/fail chat completions.
+
+    chat_status != 200 makes every completion request fail with that HTTP status.
+    """
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(request)
@@ -42,6 +45,8 @@ def _handler(seen, props_body=None, fail_contents=()):
                 return httpx.Response(404)
             return httpx.Response(200, json=props_body)
         if request.url.path == "/v1/chat/completions":
+            if chat_status != 200:
+                return httpx.Response(chat_status)
             messages = json.loads(request.content)["messages"]
             user = messages[-1]["content"]
             reply = "garbled output" if user in fail_contents else _REPLIES.get(user, "ok")
@@ -172,8 +177,9 @@ class TestSamplingLayer:
         entry = REGISTRY["qwen3"]
         verdict = SamplingLayer().run(engine, entry, "qwen3")
         engine.close()
-        # (3 failed probes + 1 mismatched param) / (6 probes + 3 compared params)
-        assert verdict.divergence_score == round(4 / 9, 3)
+        # 3 failed behavioral probes of 6: served defaults never join the
+        # behavioral denominator.
+        assert verdict.divergence_score == 0.5
         assert verdict.est_capability_loss_pct > 0
 
     def test_bench_signature_without_served_evidence_unchanged(self):
@@ -214,8 +220,8 @@ class TestServedMismatchFloor:
         assert verdict.is_misconfigured is False
 
     def test_floor_never_lowers_a_higher_score(self):
-        # Existing 4/9 scenario (3 failed probes + 1 mismatch): the floor only
-        # ever raises the divergence, never lowers it.
+        # 3 failed behavioral probes of 6 give 0.5: the 0.4 floor only ever
+        # raises the divergence, never lowers it.
         props = {"default_generation_settings": {"temperature": 1.5, "top_p": 0.8, "repeat_penalty": 1.05}}
         failing = {
             "Reply with exactly three words: one two three",
@@ -227,4 +233,58 @@ class TestServedMismatchFloor:
         )
         verdict = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
         engine.close()
-        assert verdict.divergence_score == round(4 / 9, 3)
+        assert verdict.divergence_score == 0.5
+        assert verdict.est_capability_loss_pct > 0
+
+
+class TestSamplingScoringExcludesNonBehavioralInputs:
+    """Only behavioral probes shape the sampling divergence ratio.
+
+    Fail-before (v0.4.0): matching /props params were added to the denominator
+    (2/6 became 2/9, masking a real failure) and HTTP-failed probes were counted
+    as behavioral misses when a served mismatch existed (7/9 instead of 0.4).
+    """
+
+    _MATCHING_PROPS = {
+        "default_generation_settings": {"temperature": 0.7, "top_p": 0.8, "repeat_penalty": 1.05}
+    }
+    _MIS_SERVED_PROPS = {
+        "default_generation_settings": {"temperature": 1.5, "top_p": 0.8, "repeat_penalty": 1.05}
+    }
+    _TWO_FAILING = {
+        "What is 2+2? Reply with ONLY the number.",
+        'Reply with this exact JSON: {"result": true}. Nothing else.',
+    }
+
+    def _run(self, props_body=None, fail_contents=(), chat_status=200):
+        engine = ProbeEngine(
+            "http://mock",
+            transport=httpx.MockTransport(
+                _handler([], props_body=props_body, fail_contents=fail_contents, chat_status=chat_status)
+            ),
+        )
+        verdict = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        return verdict
+
+    def test_matching_props_do_not_dilute_behavioral_failure(self):
+        with_props = self._run(self._MATCHING_PROPS, self._TWO_FAILING)
+        without_props = self._run(None, self._TWO_FAILING)
+        for verdict in (with_props, without_props):
+            assert verdict.divergence_score == round(2 / 6, 3)
+            assert verdict.est_capability_loss_pct == 11.0
+            assert verdict.is_misconfigured is True
+
+    def test_all_500_with_served_mismatch_uses_floor_and_behavioral_evidence_only(self):
+        verdict = self._run(self._MIS_SERVED_PROPS, chat_status=500)
+        assert verdict.divergence_score == 0.4
+        assert verdict.est_capability_loss_pct == 13.0
+        assert verdict.is_misconfigured is True
+        assert "temperature" in verdict.evidence[0]
+        assert all("HTTP error" not in e for e in verdict.evidence)
+
+    def test_all_500_with_matching_props_stays_inconclusive(self):
+        verdict = self._run(self._MATCHING_PROPS, chat_status=500)
+        assert verdict.inconclusive is True
+        assert verdict.divergence_score == 0.0
+        assert verdict.est_capability_loss_pct == 0.0

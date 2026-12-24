@@ -79,19 +79,21 @@ class SamplingLayer:
     ) -> LayerVerdict:
         # (mismatch lines, params compared) from /props, when the server
         # exposed its default sampler; None = behavioral probes only.
-        total = len(results)
-        failed = [r for r in results if not r.success]
-        misses = len(failed)
-        denom = total
+        # Transport-error probes never reached a behavioral check, so they are
+        # excluded from both the miss count and the behavioral denominator.
+        behavioral = [r for r in results if not r.transport_error]
+        failed = [r for r in behavioral if not r.success]
+        behavioral_divergence = len(failed) / len(behavioral) if behavioral else 0.0
         evidence = [
             f"{r.probe_id}: {r.detail or 'passed'}"
-            + (f" — resp='{r.response_text[:60]}'..." if not r.success and r.response_text else "")
+            + (f" — resp='{r.response_text[:60]}'..." if r.response_text else "")
             for r in failed
         ]
+        mismatches: list[str] = []
         if served_evidence is not None:
-            mismatches, checked = served_evidence
-            denom += checked
-            misses += len(mismatches)
+            mismatches, _checked = served_evidence
+            # Matching params never enter the behavioral ratio: they are not
+            # probe behavior and would dilute a real failure.
             if mismatches:
                 # Named-param evidence first: it points straight at the bad setting.
                 evidence = mismatches + evidence
@@ -99,8 +101,8 @@ class SamplingLayer:
                 evidence.insert(0, "served sampler defaults match the canonical registry")
         if not evidence:
             evidence = ["all sampling probes passed — sampler appears correctly configured"]
-        divergence = misses / denom if denom else 0.0
-        if served_evidence is not None and served_evidence[0]:
+        divergence = behavioral_divergence
+        if mismatches:
             # A served default that differs from canonical is the
             # misconfiguration observed directly, not probe noise — it must
             # not be diluted below the misconfiguration threshold by passing
