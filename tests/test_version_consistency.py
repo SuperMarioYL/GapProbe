@@ -38,7 +38,7 @@ def test_site_json_content_version_matches():
 
 
 def test_readme_badges_match():
-    for readme in ("README.md", "README.zh-CN.md"):
+    for readme in ("README.md", "README.en.md"):
         text = (REPO_ROOT / readme).read_text(encoding="utf-8")
         assert f"`v{EXPECTED}`" in text
 
