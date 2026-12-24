@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-25
+
+### Fixed
+- Malformed 200 completions are treated as protocol failures even when mixed with passing probes: a 200 response with no usable choice/content (error envelope, `"content": null`, or a non-object `choices[0]`) now makes the layer inconclusive instead of entering the failed-probe count and fabricating capability loss. A 200 body with a non-object `choices[0]` also no longer raises `AttributeError` out of the probe run.
+- A partially inconclusive run no longer reports "configuration looks correct": when one layer could not be probed (every probe failed at the HTTP/transport level) and the other is clean, the verdict reports a probe-run failure naming the unprobed layer, and the suggested fix tells the user to resolve server errors first.
+- Sampling divergence is computed from behavioral probes only: matching `/props` params no longer enter the denominator (a real 2/6 failure stays 0.333 instead of diluting to 0.222), and HTTP-failed probes are no longer counted as behavioral misses alongside a served mismatch (a confirmed mismatch reports the 0.4 floor / 13.0% instead of 7/9).
+
 ## [0.4.0] — 2026-11-21
 
 ### Fixed
@@ -45,7 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CLI: `gapprobe probe --endpoint <url>` prints a screenshot-able one-line verdict; `gapprobe bench` runs the 20-case bench.
 - Bilingual README (中文 + English).
 
-[Unreleased]: https://github.com/SuperMarioYL/GapProbe/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/GapProbe/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/SuperMarioYL/GapProbe/releases/tag/v0.5.0
 [0.4.0]: https://github.com/SuperMarioYL/GapProbe/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SuperMarioYL/GapProbe/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SuperMarioYL/GapProbe/releases/tag/v0.2.0

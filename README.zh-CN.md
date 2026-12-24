@@ -9,7 +9,7 @@
 
 **对本地模型服务运行两组行为探针，分别查看 chat-template 与 sampling 的失败信号。**
 
-`v0.4.0` · `Python 3.12+` · [MIT](LICENSE)
+`v0.5.0` · `Python 3.12+` · [MIT](LICENSE)
 
 [Website](https://gapprobe.lei6393.com) · [Demo record](docs/demo-results.json)
 
@@ -143,7 +143,7 @@ $ python examples/presentation_registry.py
 
 ## 配置
 
-注册表每组各 6 个探针。chat-template 探针固定 temperature=0.0 以保证确定性；采样探针不带 temperature，按服务器默认采样参数运行。所有请求 max_tokens=128，逐个发送并暂停 0.3 秒；不是对 sampler 参数进行扫描实验。当服务器暴露默认采样设置（llama.cpp `/props`）时，会与注册表的 canonical sampler 对比；确认的偏差即使所有行为探针通过也会判定该层配置错误。若补全消息没有可用文本（例如 `content: null` 的工具调用回复，或没有 choice 的 200 错误响应体），会报告为协议失败并将该层标记为无法判定，而不是计为一次行为探针失败。若所有探针都在 HTTP/传输层失败（连接错误、4xx/5xx），本次运行会报告为探测失败，而不归因于模型配置；应先修复服务器。
+注册表每组各 6 个探针。chat-template 探针固定 temperature=0.0 以保证确定性；采样探针不带 temperature，按服务器默认采样参数运行。所有请求 max_tokens=128，逐个发送并暂停 0.3 秒；不是对 sampler 参数进行扫描实验。当服务器暴露默认采样设置（llama.cpp `/props`）时，会与注册表的 canonical sampler 对比；确认的偏差即使所有行为探针通过也会判定该层配置错误。若补全消息没有可用文本（例如 `content: null` 的工具调用回复，或没有 choice 的 200 错误响应体），会报告为协议失败并将该层标记为无法判定，而不是计为一次行为探针失败。若所有探针都在 HTTP/传输层失败（连接错误、4xx/5xx），本次运行会报告为探测失败，而不归因于模型配置；应先修复服务器。当某一层无法判定而另一层正常时，结果会报告为部分探测失败并点名未测成的层，而不会声称配置正确。`/props` 中与参考值一致的参数不会稀释行为探针的失败比例：sampling 的 divergence 只由行为探针计算，确认的默认采样偏差则应用配置错误的保底阈值。
 
 ## 路线图与范围
 
