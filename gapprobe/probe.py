@@ -21,6 +21,10 @@ class ProbeResult:
     # The probe never reached a behavioral check (connection error, HTTP 4xx/5xx,
     # unparseable body): a server-side failure, not a model-behavior signal.
     transport_error: bool = False
+    # The server answered 200 but with no usable choice/content (error
+    # envelope, content: null, non-object choice): a protocol failure, scored
+    # like a transport error and never as a failed behavioral probe.
+    protocol_error: bool = False
 
 
 def all_transport_errors(results: list[ProbeResult]) -> bool:
@@ -61,7 +65,10 @@ def _completion_text(data: object) -> str | None:
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return None
-    return _message_text(choices[0].get("message"))
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return None
+    return _message_text(choice.get("message"))
 
 
 class ProbeEngine:
@@ -141,6 +148,7 @@ class ProbeEngine:
                 success=False,
                 detail="malformed completion response: no usable choice/content",
                 transport_error=True,
+                protocol_error=True,
             )
         text = text.strip()
         success = True

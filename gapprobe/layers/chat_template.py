@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from gapprobe.probe import ProbeEngine, ProbeResult, all_transport_errors
 from gapprobe.registry import ModelEntry, calibrate_loss
-from gapprobe.verdict import LayerVerdict, transport_failure_verdict
+from gapprobe.verdict import LayerVerdict, protocol_failure_verdict, transport_failure_verdict
 
 
 class ChatTemplateLayer:
@@ -15,6 +15,12 @@ class ChatTemplateLayer:
     def run(self, engine: ProbeEngine, entry: ModelEntry, model_key: str) -> LayerVerdict:
         probes = entry.chat_template_probes
         results: list[ProbeResult] = engine.run_probes(probes)
+        # A malformed 200 completion is a protocol failure, not a behavioral
+        # miss: scoring it would fabricate capability loss for a response the
+        # model never produced. Check it before any behavioral scoring.
+        protocol_failures = [r for r in results if r.protocol_error]
+        if protocol_failures:
+            return protocol_failure_verdict(self.LAYER_NAME, len(protocol_failures))
         if all_transport_errors(results):
             return transport_failure_verdict(self.LAYER_NAME, len(results))
         return self._build_verdict(results, model_key)

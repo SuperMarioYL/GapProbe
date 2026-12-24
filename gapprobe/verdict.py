@@ -46,6 +46,28 @@ def transport_failure_verdict(layer: LayerName, failed_probe_count: int) -> Laye
     )
 
 
+def protocol_failure_verdict(layer: LayerName, failed_probe_count: int) -> LayerVerdict:
+    """Verdict for a layer whose probe run hit malformed 200 completions.
+
+    A 200 response with no usable choice/content (an error envelope, content:
+    null, or a non-object choice) never reached a behavioral check. Scoring it
+    as a failed probe would fabricate capability loss for a response the model
+    never produced, so the layer is inconclusive until the protocol failure is
+    resolved.
+    """
+    return LayerVerdict(
+        layer=layer,
+        divergence_score=0.0,
+        est_capability_loss_pct=0.0,
+        inconclusive=True,
+        evidence=[
+            f"{failed_probe_count} probe(s) returned malformed completion responses "
+            "(protocol failure) — layer result is inconclusive, not attributable to "
+            "model configuration"
+        ],
+    )
+
+
 @dataclass
 class AttributionVerdict:
     """The cross-layer attribution verdict — the product's core primitive."""

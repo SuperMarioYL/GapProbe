@@ -11,6 +11,8 @@ needed.
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from typer.testing import CliRunner
@@ -19,6 +21,9 @@ from gapprobe.cli import app
 from gapprobe.layers.chat_template import ChatTemplateLayer
 from gapprobe.probe import ProbeEngine, ProbeSpec
 from gapprobe.registry import REGISTRY
+
+# Canonical replies keyed by the probe's last user message (shared fixture).
+from test_sampling_defaults import _REPLIES  # noqa: I001
 
 runner = CliRunner()
 
@@ -42,6 +47,34 @@ def _engine(chat_body: dict, models: list[dict] | None = None) -> ProbeEngine:
             return httpx.Response(404)
         if request.url.path == "/v1/chat/completions":
             return httpx.Response(200, json=chat_body)
+        return httpx.Response(404)
+
+    return ProbeEngine("http://mock", transport=httpx.MockTransport(handle))
+
+
+# Two chat-template probes among the six that answer with a malformed 200
+# completion in the mixed scenarios; the remaining probes answer canonically.
+_MIXED_FAILING = {
+    "Call the get_weather tool for Tokyo. Reply with ONLY the tool call JSON.",
+    "What is my name? Reply with ONLY the name.",
+}
+
+
+def _mixed_engine(malformed_body: dict | None) -> ProbeEngine:
+    """Engine serving canonical replies except for `_MIXED_FAILING`, which
+    answer with `malformed_body` (or canonically when it is None)."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "Qwen3-32B"}]})
+        if request.url.path == "/props":
+            return httpx.Response(404)
+        if request.url.path == "/v1/chat/completions":
+            user = json.loads(request.content)["messages"][-1]["content"]
+            if malformed_body is not None and user in _MIXED_FAILING:
+                return httpx.Response(200, json=malformed_body)
+            reply = _REPLIES.get(user, "ok")
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
         return httpx.Response(404)
 
     return ProbeEngine("http://mock", transport=httpx.MockTransport(handle))
@@ -98,6 +131,65 @@ class TestContentNormalisation:
         result = engine.run_probe(_PROBE)
         engine.close()
         assert "\n" not in result.detail
+        assert result.protocol_error is True
+        assert result.transport_error is True
+
+
+class TestMixedProtocolFailures:
+    """Unusable 200 completions mixed with passing probes must not be scored
+    as behavioral failures."""
+
+    def _assert_inconclusive(self, verdict):
+        assert verdict.inconclusive is True
+        assert verdict.divergence_score == 0.0
+        assert verdict.est_capability_loss_pct == 0.0
+        assert verdict.is_misconfigured is False
+        assert "protocol" in verdict.evidence[0].lower()
+        assert "malformed" in verdict.evidence[0].lower()
+        assert not any("not found" in e for e in verdict.evidence)
+
+    def test_mixed_error_envelopes_make_layer_inconclusive(self):
+        engine = _mixed_engine({"error": {"message": "context length exceeded"}})
+        verdict = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        self._assert_inconclusive(verdict)
+
+    def test_mixed_null_contents_make_layer_inconclusive(self):
+        engine = _mixed_engine({"choices": [{"message": {"content": None}}]})
+        verdict = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        self._assert_inconclusive(verdict)
+
+    def test_all_canonical_replies_stay_clean(self):
+        engine = _mixed_engine(None)
+        verdict = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        assert verdict.inconclusive is False
+        assert verdict.divergence_score == 0.0
+        assert verdict.is_misconfigured is False
+
+
+class TestNonDictChoices:
+    @pytest.mark.parametrize("body", [
+        {"choices": [None]},
+        {"choices": ["upstream error"]},
+    ])
+    def test_non_dict_choice_is_a_protocol_failure(self, body):
+        engine = _engine(body)
+        result = engine.run_probe(_PROBE)
+        engine.close()
+        assert result.success is False
+        assert result.transport_error is True
+        assert result.protocol_error is True
+        assert result.detail == "malformed completion response: no usable choice/content"
+
+    def test_layer_inconclusive_on_non_dict_choices(self):
+        engine = _engine({"choices": [None]})
+        verdict = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        assert verdict.inconclusive is True
+        assert verdict.divergence_score == 0.0
+        assert verdict.est_capability_loss_pct == 0.0
 
 
 class TestMultiModelDetection:
@@ -134,4 +226,15 @@ class TestCliEndToEnd:
         assert result.exit_code == 0
         assert "probe run failed" in result.output
         assert "capability loss" not in result.output
+        assert "Traceback" not in result.output
+
+    def test_mixed_malformed_server_prints_no_capability_loss(self, monkeypatch):
+        monkeypatch.setattr(
+            "gapprobe.probe.ProbeEngine",
+            lambda endpoint: _mixed_engine({"error": {"message": "context length exceeded"}}),
+        )
+        result = runner.invoke(app, ["probe", "--endpoint", "http://localhost:8080"])
+        assert result.exit_code == 0
+        assert "capability loss" not in result.output
+        assert "--chat-template qwen3" not in result.output
         assert "Traceback" not in result.output
