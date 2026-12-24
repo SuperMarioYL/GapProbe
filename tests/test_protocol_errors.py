@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from gapprobe.cli import app
 from gapprobe.layers.chat_template import ChatTemplateLayer
+from gapprobe.layers.sampling import SamplingLayer
 from gapprobe.probe import ProbeEngine, ProbeSpec
 from gapprobe.registry import REGISTRY
 
@@ -59,10 +60,21 @@ _MIXED_FAILING = {
     "What is my name? Reply with ONLY the name.",
 }
 
+# The sampling-layer equivalent: two of the six sampling probes malformed,
+# the other four canonical.
+_SAMPLING_MIXED_FAILING = {
+    "What is 2+2? Reply with ONLY the number.",
+    'Reply with this exact JSON: {"result": true}. Nothing else.',
+}
 
-def _mixed_engine(malformed_body: dict | None) -> ProbeEngine:
-    """Engine serving canonical replies except for `_MIXED_FAILING`, which
-    answer with `malformed_body` (or canonically when it is None)."""
+
+def _mixed_engine(
+    malformed_body: dict | None, failing: set[str] | None = None
+) -> ProbeEngine:
+    """Engine serving canonical replies except for `failing`, which answer
+    with `malformed_body` (or canonically when it is None)."""
+
+    failing = _MIXED_FAILING if failing is None else failing
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
@@ -71,13 +83,23 @@ def _mixed_engine(malformed_body: dict | None) -> ProbeEngine:
             return httpx.Response(404)
         if request.url.path == "/v1/chat/completions":
             user = json.loads(request.content)["messages"][-1]["content"]
-            if malformed_body is not None and user in _MIXED_FAILING:
+            if malformed_body is not None and user in failing:
                 return httpx.Response(200, json=malformed_body)
             reply = _REPLIES.get(user, "ok")
             return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
         return httpx.Response(404)
 
     return ProbeEngine("http://mock", transport=httpx.MockTransport(handle))
+
+
+def _assert_protocol_inconclusive(verdict) -> None:
+    assert verdict.inconclusive is True
+    assert verdict.divergence_score == 0.0
+    assert verdict.est_capability_loss_pct == 0.0
+    assert verdict.is_misconfigured is False
+    assert "protocol" in verdict.evidence[0].lower()
+    assert "malformed" in verdict.evidence[0].lower()
+    assert not any("not found" in e for e in verdict.evidence)
 
 
 class TestContentNormalisation:
@@ -139,26 +161,17 @@ class TestMixedProtocolFailures:
     """Unusable 200 completions mixed with passing probes must not be scored
     as behavioral failures."""
 
-    def _assert_inconclusive(self, verdict):
-        assert verdict.inconclusive is True
-        assert verdict.divergence_score == 0.0
-        assert verdict.est_capability_loss_pct == 0.0
-        assert verdict.is_misconfigured is False
-        assert "protocol" in verdict.evidence[0].lower()
-        assert "malformed" in verdict.evidence[0].lower()
-        assert not any("not found" in e for e in verdict.evidence)
-
     def test_mixed_error_envelopes_make_layer_inconclusive(self):
         engine = _mixed_engine({"error": {"message": "context length exceeded"}})
         verdict = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
         engine.close()
-        self._assert_inconclusive(verdict)
+        _assert_protocol_inconclusive(verdict)
 
     def test_mixed_null_contents_make_layer_inconclusive(self):
         engine = _mixed_engine({"choices": [{"message": {"content": None}}]})
         verdict = ChatTemplateLayer().run(engine, REGISTRY["qwen3"], "qwen3")
         engine.close()
-        self._assert_inconclusive(verdict)
+        _assert_protocol_inconclusive(verdict)
 
     def test_all_canonical_replies_stay_clean(self):
         engine = _mixed_engine(None)
@@ -167,6 +180,43 @@ class TestMixedProtocolFailures:
         assert verdict.inconclusive is False
         assert verdict.divergence_score == 0.0
         assert verdict.is_misconfigured is False
+
+
+class TestMixedProtocolFailuresSampling:
+    """The same malformed-completion rule applies to the sampling layer."""
+
+    def test_mixed_error_envelopes_make_sampling_layer_inconclusive(self):
+        engine = _mixed_engine(
+            {"error": {"message": "context length exceeded"}},
+            failing=_SAMPLING_MIXED_FAILING,
+        )
+        verdict = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        _assert_protocol_inconclusive(verdict)
+
+    def test_mixed_null_contents_make_sampling_layer_inconclusive(self):
+        engine = _mixed_engine(
+            {"choices": [{"message": {"content": None}}]},
+            failing=_SAMPLING_MIXED_FAILING,
+        )
+        verdict = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        _assert_protocol_inconclusive(verdict)
+
+    def test_all_canonical_sampling_stays_clean(self):
+        engine = _mixed_engine(None, failing=_SAMPLING_MIXED_FAILING)
+        verdict = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        assert verdict.inconclusive is False
+        assert verdict.divergence_score == 0.0
+        assert verdict.is_misconfigured is False
+
+    def test_all_malformed_sampling_is_inconclusive(self):
+        engine = _engine({"error": {"message": "context length exceeded"}})
+        verdict = SamplingLayer().run(engine, REGISTRY["qwen3"], "qwen3")
+        engine.close()
+        assert verdict.inconclusive is True
+        assert verdict.divergence_score == 0.0
 
 
 class TestNonDictChoices:

@@ -9,7 +9,7 @@ from gapprobe.registry import (
     SamplerDefaults,
     calibrate_loss,
 )
-from gapprobe.verdict import LayerVerdict, transport_failure_verdict
+from gapprobe.verdict import LayerVerdict, protocol_failure_verdict, transport_failure_verdict
 
 _SAMPLER_PARAMS = ("temperature", "top_p", "repeat_penalty")
 
@@ -53,6 +53,12 @@ class SamplingLayer:
 
     def run(self, engine: ProbeEngine, entry: ModelEntry, model_key: str) -> LayerVerdict:
         results: list[ProbeResult] = engine.run_probes(entry.sampling_probes)
+        # A malformed 200 completion is a protocol failure, not a behavioral
+        # miss: scoring it would fabricate capability loss for a response the
+        # model never produced. Check it before any behavioral scoring.
+        protocol_failures = [r for r in results if r.protocol_error]
+        if protocol_failures:
+            return protocol_failure_verdict(self.LAYER_NAME, len(protocol_failures))
         served = engine.fetch_served_defaults()
         served_evidence = None
         if served is not None:
